@@ -11,6 +11,7 @@
   const approach = (cur, tgt, rise, fall, dt) => cur + (tgt - cur) * (1 - Math.exp(-(tgt > cur ? rise : fall) * dt));
   function rng(seed) { return function () { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
   const ADD = T.AdditiveBlending;
+  const ZERO5 = Object.freeze([0, 0, 0, 0, 0]);   // dùng chung khi mất dữ liệu, không cấp phát mỗi frame
 
   const CORE_VS = `
     uniform float uTime,uMid,uBeat; varying vec3 vN; varying vec3 vP; varying vec3 vView;
@@ -226,13 +227,14 @@
     _updateParticles(dt, tb) {
       const p = this.part, d = this.pd, N = this.activeN, t = this.time;
       p.tre = approach(p.tre, tb[4] * 0.7 + tb[3] * 0.3, 16, 5, dt); p.bass = approach(p.bass, tb[0], 6, 3, dt); p.beat *= Math.exp(-4 * dt);
-      this.bursts = this.bursts.filter((b) => t - b.t0 < 1.6);
+      for (let k = this.bursts.length - 1; k >= 0; k--) if (t - this.bursts[k].t0 >= 1.6) this.bursts.splice(k, 1);
+      const bs = this.bursts, nb = bs.length;
       const follow = 1 - Math.exp(-10 * dt);
       for (let i = 0; i < N; i++) {
         const e = d.e[i] = approach(d.e[i], p.tre, d.resp[i] * 1.4, d.resp[i] * 0.5, dt);
         d.th[i] += d.sp[i] * (1 + e * 2.2 * p.gain) * dt;
         let r = d.r[i] * (1 + p.bass * 0.035), push = 0;
-        for (const b of this.bursts) { const a = t - b.t0 - d.dly[i]; if (a > 0) { const x = a / 0.45; push += b.p * d.gate[i] * d.gain[i] * x * Math.exp(1 - x) * 1.3; } }
+        for (let k = 0; k < nb; k++) { const b = bs[k], a = t - b.t0 - d.dly[i]; if (a > 0) { const x = a / 0.45; push += b.p * d.gate[i] * d.gain[i] * x * Math.exp(1 - x) * 1.3; } }
         push = Math.min(push, 1.4); r += push;
         const fl = Math.sin(t * (1.3 + d.resp[i] * 0.2) + d.ph[i]) * 0.1 * e;
         const x = r * Math.cos(d.th[i]), y = r * Math.sin(d.th[i]) * Math.sin(d.inc[i]) * 0.9 + fl, z = r * Math.sin(d.th[i]) * Math.cos(d.inc[i]);
@@ -271,14 +273,15 @@
       this.ringGain = 1;
     }
     _updateRings(dt, tb) {
-      this.rings.forEach((r, i) => {
+      for (let i = 0; i < this.rings.length; i++) {
+        const r = this.rings[i];
         r.lm = approach(r.lm, tb[1], 4 + i, 1.5 + i * 0.3, dt); r.bs = approach(r.bs, tb[0], 6 + i * 0.8, 2 + i * 0.3, dt);
         r.vel = approach(r.vel, r.base * (1 + r.lm * 2.2 * this.ringGain), 2 + i * 0.5, 2 + i * 0.5, dt);
         r.rot += r.vel * dt; r.mesh.rotation.z = r.rot;
         r.pulse *= Math.exp(-(2.2 + i * 0.4) * dt); r.head += dt * (4 + r.pulse * 3);
         const u = r.u; u.uTime.value = this.time; u.uAmp.value = clamp(r.bs * r.ampMax * this.ringGain, 0, r.ampMax * 1.2);
         u.uHead.value = r.head; u.uPulse.value = clamp(r.pulse, 0, 1); u.uBase.value = 0.3 + r.bs * 0.35;
-      });
+      }
     }
 
     /* ---------- ĐIỀU PHỐI ---------- */
@@ -291,16 +294,19 @@
     }
     _onTrans(I) { this.bursts.push({ t0: this.time, p: I * 0.9 }); if (this.bursts.length > 4) this.bursts.shift(); }
     feed(f) {
+      // Khi đang ẩn/tạm dừng render thì bỏ qua: tránh tích tụ sự kiện beat/transient không được xử lý.
+      if (!this.running || this.disposed || !f || !f.b || !f.spec || !f.wave) return;
+      const n = (x) => (Number.isFinite(x) ? x : 0);
       this.lastFeed = performance.now();
-      for (let i = 0; i < 5; i++) this.tg.b[i] = f.b[i];
-      this.tg.rms = f.rms;
-      for (let i = 0; i < 64; i++) this.tg.spec[i] = f.spec[i] / 255;
-      for (let i = 0; i < 32; i++) this.tg.wave[i] = f.wave[i] / 128;
-      if (f.beat > 0) this._onBeat(f.beat);
-      if (f.trans > 0) this._onTrans(f.trans);
+      for (let i = 0; i < 5; i++) this.tg.b[i] = clamp(n(f.b[i]), 0, 1);
+      this.tg.rms = n(f.rms);
+      for (let i = 0; i < 64; i++) this.tg.spec[i] = clamp(n(f.spec[i]) / 255, 0, 1);
+      for (let i = 0; i < 32; i++) this.tg.wave[i] = clamp(n(f.wave[i]) / 128, -1, 1);
+      if (f.beat > 0) this._onBeat(clamp(n(f.beat), 0, 1));
+      if (f.trans > 0) this._onTrans(clamp(n(f.trans), 0, 1));
     }
     update(dt) {
-      const stale = performance.now() - this.lastFeed > 600, tb = stale ? [0, 0, 0, 0, 0] : this.tg.b;
+      const stale = performance.now() - this.lastFeed > 600, tb = stale ? ZERO5 : this.tg.b;
       for (let i = this.sched.length - 1; i >= 0; i--) if (this.sched[i].at <= this.time) { this.sched[i].fn(); this.sched.splice(i, 1); }
       // ưu tiên theo tần số chủ đạo
       this.dom = approach(this.dom, clamp(tb[0] / (tb[0] + tb[4] + 0.05), 0, 1), 3, 3, dt);
@@ -313,7 +319,7 @@
       if (!this.running || this.disposed) return;
       this.raf = requestAnimationFrame(this._loop);
       const t = ts / 1000; let dt = this.last ? t - this.last : 0.016; this.last = t;
-      if (dt > 0) { this.fps = lerp(this.fps, 1 / dt, 0.05); this.lowFrames = this.fps < 40 ? this.lowFrames + 1 : Math.max(0, this.lowFrames - 1); }
+      if (dt > 0 && dt < 0.2) { this.fps = lerp(this.fps, 1 / dt, 0.05); this.lowFrames = this.fps < 35 ? this.lowFrames + 1 : Math.max(0, this.lowFrames - 1); }
       if (this.lowFrames > 120) this._degrade();
       dt = Math.min(Math.max(dt, 0.001), 0.05); this.time += dt;
       if (this.lost) return;
@@ -334,11 +340,11 @@
     }
     setActive(on) {
       if (this.disposed) return;
-      if (on && !this.running) { this.running = true; this.last = 0; this.raf = requestAnimationFrame(this._loop); }
+      if (on && !this.running) { this.running = true; this.last = 0; this.fps = 60; this.lowFrames = 0; this.sched.length = 0; this.bursts.length = 0; this.raf = requestAnimationFrame(this._loop); }
       else if (!on && this.running) { this.running = false; cancelAnimationFrame(this.raf); this.raf = 0; }
     }
     dispose() {
-      if (this.disposed) return; this.setActive(false); this.disposed = true;
+      if (this.disposed) return; this.setActive(false); this.disposed = true; this.sched.length = 0; this.bursts.length = 0;
       this.canvas.removeEventListener('webglcontextlost', this._onLost); this.canvas.removeEventListener('webglcontextrestored', this._onRestored);
       this.scene.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); } });
       if (this.glowTex) this.glowTex.dispose();
